@@ -79,7 +79,7 @@ int fim_sync_exit_pipe[2] = {-1, -1};
 // Kept so fim_sync_teardown() can wait for the thread before destroying the sync handle.
 static HANDLE fim_sync_thread_handle = NULL;
 
-#define FIM_SYNC_EXIT_TIMEOUT_MS 20000
+#define FIM_SYNC_EXIT_TIMEOUT_MS 5000
 #endif
 
 // Serializes syscheck.sync_handle use against the shutdown teardown (issue #37334): the
