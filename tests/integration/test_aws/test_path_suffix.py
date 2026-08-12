@@ -106,9 +106,19 @@ def test_path_suffix(
     only_logs_after = metadata['only_logs_after']
     path_suffix = metadata['path_suffix']
     expected_results = metadata['expected_results']
-    # '.*' before AWSLogs tolerates the per-run namespace prefix ('<run>/AWSLogs/...') injected under
-    # issue #38194; matches the bare 'AWSLogs/...' unchanged when running locally without a namespace.
-    pattern = fr".*WARNING: Bucket:  -  No logs found in '.*AWSLogs/{path_suffix}/'. Check the provided prefix.*\n*"
+    # The module reports "no data" for an empty path_suffix in one of two valid ways, depending on whether
+    # the per-run namespace prefix ('<run>/', issue #38194) has any sibling content when check_bucket runs:
+    #   - find_account_ids: "No logs found in '<run>/AWSLogs/<suffix>/'. Check the provided prefix" (the
+    #     base prefix lists no account), or
+    #   - check_bucket: "No files were found in '<bucket>/<run>/<suffix>/'. No logs will be processed" (the
+    #     run prefix itself lists empty, e.g. the empty cases upload nothing).
+    # Accept either. '.*' before the suffix tolerates the '<run>/' prefix; both match locally (no namespace).
+    pattern = (
+        fr".*WARNING: Bucket:  -  (?:"
+        fr"No logs found in '.*AWSLogs/{path_suffix}/'. Check the provided prefix"
+        fr"|No files were found in '.*{path_suffix}/'. No logs will be processed"
+        fr").*\n*"
+    )
 
     parameters = [
         'wodles/aws/aws-s3',
