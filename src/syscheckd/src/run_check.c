@@ -78,6 +78,7 @@ int fim_sync_exit_pipe[2] = {-1, -1};
 #ifdef WIN32
 // Kept so fim_sync_teardown() can wait for the thread before destroying the sync handle.
 static HANDLE fim_sync_thread_handle = NULL;
+static DWORD fim_sync_thread_id = 0;
 
 #define FIM_SYNC_EXIT_TIMEOUT_MS 5000
 #endif
@@ -131,6 +132,13 @@ bool is_fim_shutdown = false;
 static void fim_sync_teardown(void) {
     HANDLE sync_thread = NULL;
     bool thread_exited = true;
+
+    /* This runs in the caller's thread, and merror_exit() reaches it through WinSetError() from
+     * whichever thread failed. If that is the synchronization thread itself, it can neither wait
+     * for nor destroy what it is using. */
+    if (fim_sync_thread_id != 0 && GetCurrentThreadId() == fim_sync_thread_id) {
+        return;
+    }
 
     if (syscheck.sync_handle) {
         asp_stop(syscheck.sync_handle);
@@ -790,7 +798,7 @@ void start_daemon()
 
     if (syscheck.enable_synchronization) {
         fim_sync_module_running = 1;
-        fim_sync_thread_handle = CreateThread(NULL, 0, fim_run_integrity, NULL, 0, NULL);
+        fim_sync_thread_handle = CreateThread(NULL, 0, fim_run_integrity, NULL, 0, &fim_sync_thread_id);
         if (fim_sync_thread_handle == NULL) {
             merror(THREAD_ERROR);
             fim_sync_module_running = 0;
