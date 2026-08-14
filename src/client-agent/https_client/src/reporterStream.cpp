@@ -17,9 +17,6 @@
 
 namespace
 {
-    // Reporters never retry in the loop: a fresh snapshot is collected next
-    // cycle, so a failed send just reschedules.
-    constexpr uint32_t REPORTER_MAX_ATTEMPTS = 1;
     constexpr auto MIN_SLEEP = std::chrono::milliseconds
     {
         100
@@ -111,7 +108,7 @@ void ReporterStream::runPath(Path& path, Backoff& backoff, Waiter& waiter,
     // /config push was actually attempted and with what payload size.
     LOGFN_DEBUG2(m_logFn, "Sending %s snapshot (%zu bytes).", path.target.c_str(), document->size());
 
-    const auto result = m_sender.send(spec, waiter, REPORTER_MAX_ATTEMPTS);
+    const auto result = m_sender.send(spec, waiter, m_config.reporterMaxAttempts);
 
     if (result.outcome == OutcomeClass::Ok)
     {
