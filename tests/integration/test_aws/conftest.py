@@ -91,6 +91,73 @@ def _delete_run_namespace(s3_client, bucket_name):
         logger.warning("Could not delete run namespace '%s/': %s", _RUN_ID, exc)
 
 
+def _notif_rule_id():
+    return f"wazuh-it-{_RUN_ID}"
+
+
+def _merge_queue_configs(cfg, keep_rule=None, add_rule=None):
+    """Rebuild a bucket notification config from an existing one: drop any rule with our Id, optionally
+    add ours, and preserve Topic/Lambda/EventBridge configs so we never clobber unrelated notifications."""
+    rule_id = _notif_rule_id()
+    queues = [q for q in cfg.get('QueueConfigurations', []) if q.get('Id') != rule_id]
+    if add_rule:
+        queues.append(add_rule)
+    out = {'QueueConfigurations': queues}
+    for k in ('TopicConfigurations', 'LambdaFunctionConfigurations', 'EventBridgeConfiguration'):
+        if cfg.get(k):
+            out[k] = cfg[k]
+    return out
+
+
+def _set_run_bucket_notification(s3_resource, bucket_name, sqs_queue_arn):
+    """Concurrency-safe bucket->SQS notification for the custom-bucket tests (issue #38194).
+
+    The bucket notification config is a single shared resource and the framework helper REPLACES it, so
+    two concurrent runs clobber each other. Instead register THIS run's queue with a '<run>/' prefix
+    filter, merged into the existing config, so each run is only notified of its own uploads. Read-modify-
+    write with a verify+retry loop to converge if a concurrent run's put races ours. Locally (no run id)
+    fall back to a plain single-queue put (original behaviour).
+    """
+    client = s3_resource.meta.client
+    if not _RUN_ID:
+        client.put_bucket_notification_configuration(
+            Bucket=bucket_name,
+            NotificationConfiguration={'QueueConfigurations': [
+                {'QueueArn': sqs_queue_arn, 'Events': ['s3:ObjectCreated:*']}]})
+        return
+    rule = {'Id': _notif_rule_id(), 'QueueArn': sqs_queue_arn, 'Events': ['s3:ObjectCreated:*'],
+            'Filter': {'Key': {'FilterRules': [{'Name': 'prefix', 'Value': f'{_RUN_ID}/'}]}}}
+    for _ in range(5):
+        cfg = client.get_bucket_notification_configuration(Bucket=bucket_name)
+        client.put_bucket_notification_configuration(
+            Bucket=bucket_name, NotificationConfiguration=_merge_queue_configs(cfg, add_rule=rule))
+        check = client.get_bucket_notification_configuration(Bucket=bucket_name)
+        if any(q.get('Id') == rule['Id'] for q in check.get('QueueConfigurations', [])):
+            return
+    logger.warning("Could not persist bucket notification rule for run %s", _RUN_ID)
+
+
+def _remove_run_bucket_notification(s3_resource, bucket_name):
+    """Remove THIS run's notification rule at teardown, preserving other runs' rules. Read-modify-write
+    with a verify+retry loop so a concurrent run's racing put does not resurrect our rule or drop theirs."""
+    if not _RUN_ID:
+        return
+    client = s3_resource.meta.client
+    rule_id = _notif_rule_id()
+    for _ in range(5):
+        try:
+            cfg = client.get_bucket_notification_configuration(Bucket=bucket_name)
+            client.put_bucket_notification_configuration(
+                Bucket=bucket_name, NotificationConfiguration=_merge_queue_configs(cfg))
+            check = client.get_bucket_notification_configuration(Bucket=bucket_name)
+            if not any(q.get('Id') == rule_id for q in check.get('QueueConfigurations', [])):
+                return
+        except Exception as exc:
+            logger.warning("Could not remove bucket notification rule for run %s: %s", _RUN_ID, exc)
+            return
+    logger.warning("Bucket notification rule for run %s may persist after teardown", _RUN_ID)
+
+
 def _record_uploaded_key(key):
     """Append an uploaded key to the cleanup manifest, if one is configured.
 
@@ -514,6 +581,7 @@ def manage_bucket_files(metadata: dict, s3_client, ec2_client):
         files_to_upload = []
         metadata['uploaded_file'] = ''
         flow_log_id = None
+        flow_log_owned = False
         try:
             if vpc_bucket:
                 vpc_id = os.environ.get('AWS_VPC_ID')
@@ -522,21 +590,38 @@ def manage_bucket_files(metadata: dict, s3_client, ec2_client):
                         "AWS_VPC_ID is not set. A pre-existing VPC ID is required "
                         "for VPC flow log tests. Set the IT_AWS_VPC_ID GitHub secret."
                     )
-                response = ec2_client.create_flow_logs(
-                    ResourceIds=[vpc_id],
-                    ResourceType='VPC',
-                    TrafficType='REJECT',
-                    LogDestinationType='s3',
-                    LogDestination=f'arn:aws:s3:::{bucket_name}'
-                )
-                unsuccessful = response.get('Unsuccessful', [])
-                if unsuccessful:
-                    err = unsuccessful[0]['Error']
-                    raise RuntimeError(
-                        f"Failed to create VPC flow log on {vpc_id}: "
-                        f"[{err['Code']}] {err['Message']}"
+                # The flow log's dedup key is (VPC, traffic type, destination), all shared across runs, so
+                # two concurrent runs (issue #38194) collide with FlowLogAlreadyExists. Reuse the existing
+                # one when that happens; only the run that actually created it deletes it in teardown. The
+                # flow_log_id is just used to name the synthetic S3 object, so a shared id is harmless.
+                try:
+                    response = ec2_client.create_flow_logs(
+                        ResourceIds=[vpc_id],
+                        ResourceType='VPC',
+                        TrafficType='REJECT',
+                        LogDestinationType='s3',
+                        LogDestination=f'arn:aws:s3:::{bucket_name}'
                     )
-                flow_log_id = response['FlowLogIds'][0]
+                    unsuccessful = response.get('Unsuccessful', [])
+                    if unsuccessful:
+                        err = unsuccessful[0]['Error']
+                        if err['Code'] == 'FlowLogAlreadyExists':
+                            raise ClientError({'Error': err}, 'CreateFlowLogs')
+                        raise RuntimeError(
+                            f"Failed to create VPC flow log on {vpc_id}: "
+                            f"[{err['Code']}] {err['Message']}"
+                        )
+                    flow_log_id = response['FlowLogIds'][0]
+                    flow_log_owned = True
+                except ClientError as fl_error:
+                    if fl_error.response['Error']['Code'] != 'FlowLogAlreadyExists':
+                        raise
+                    existing = ec2_client.describe_flow_logs(
+                        Filters=[{'Name': 'resource-id', 'Values': [vpc_id]}])
+                    flow_logs = existing.get('FlowLogs', [])
+                    if not flow_logs:
+                        raise
+                    flow_log_id = flow_logs[0]['FlowLogId']
                 metadata['flow_log_id'] = flow_log_id
                 for region in regions:
                     data, key = generate_file(bucket_type=bucket_type,
@@ -582,7 +667,7 @@ def manage_bucket_files(metadata: dict, s3_client, ec2_client):
                 "bucket_name": bucket_name,
                 "error": str(error)
             })
-            if flow_log_id is not None:
+            if flow_log_owned and flow_log_id is not None:
                 try:
                     ec2_client.delete_flow_logs(FlowLogIds=[flow_log_id])
                 except Exception:
@@ -595,7 +680,7 @@ def manage_bucket_files(metadata: dict, s3_client, ec2_client):
                 "bucket_name": bucket_name,
                 "error": str(error)
             })
-            if flow_log_id is not None:
+            if flow_log_owned and flow_log_id is not None:
                 try:
                     ec2_client.delete_flow_logs(FlowLogIds=[flow_log_id])
                 except Exception:
@@ -614,7 +699,7 @@ def manage_bucket_files(metadata: dict, s3_client, ec2_client):
         for key in all_keys:
             _safe_delete_key(key, bucket_name, s3_client)
 
-        if vpc_bucket and flow_log_id is not None:
+        if vpc_bucket and flow_log_owned and flow_log_id is not None:
             try:
                 ec2_client.delete_flow_logs(FlowLogIds=[flow_log_id])
             except Exception as exc:
@@ -819,7 +904,10 @@ def set_test_sqs_queue(metadata: dict, sqs_manager, s3_client) -> None:
     """
     # Get bucket name
     bucket_name = metadata["bucket_name"]
-    # Get SQS name
+    # The queue name is already unique per run: configurator._modify_metadata appends a random per-session
+    # '-<uuid>-todelete' suffix, so concurrent runs never share a queue. (Do NOT append GITHUB_RUN_ID here:
+    # it would land after '-todelete' and fall outside the IAM policy's allowed queue-name pattern.) The
+    # cross-run collision that issue #38194 fixes is the bucket notification, handled below.
     sqs_name = metadata["sqs_name"]
 
     sqs_queues, sqs_client = sqs_manager
@@ -839,10 +927,8 @@ def set_test_sqs_queue(metadata: dict, sqs_manager, s3_client) -> None:
                        sqs_queue_arn=sqs_queue_arn,
                        client=sqs_client)
 
-        # Set bucket notification configuration
-        set_bucket_event_notification_configuration(bucket_name=bucket_name,
-                                                    sqs_queue_arn=sqs_queue_arn,
-                                                    client=s3_client)
+        # Set bucket notification configuration (per-run, prefix-filtered, merged - see helper).
+        _set_run_bucket_notification(s3_client, bucket_name, sqs_queue_arn)
 
     except ClientError as error:
         # Check if the sqs exist
@@ -854,6 +940,11 @@ def set_test_sqs_queue(metadata: dict, sqs_manager, s3_client) -> None:
 
     except Exception as error:
         raise error
+
+    yield
+
+    # Remove only this run's notification rule so a concurrent run's rule survives.
+    _remove_run_bucket_notification(s3_client, bucket_name)
 
 
 """DB fixtures"""
