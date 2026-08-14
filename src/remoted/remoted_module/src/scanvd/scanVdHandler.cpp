@@ -94,11 +94,13 @@ namespace remoted::scanvd
         Impl(std::shared_ptr<remoted::common::VdClient> vdClient,
              ScanVdMetrics& metrics,
              std::string vdModulesdSocketPath,
-             size_t maxTrackedAgents)
+             size_t maxTrackedAgents,
+             int readTimeoutSeconds)
             : m_vdClient(std::move(vdClient))
             , m_metrics(metrics)
             , m_vdModulesdSocketPath(std::move(vdModulesdSocketPath))
             , m_maxTrackedAgents(maxTrackedAgents)
+            , m_readTimeoutSeconds(readTimeoutSeconds > 0 ? readTimeoutSeconds : VD_SCAN_READ_TIMEOUT_SECONDS)
             , m_stopping(false)
         {
             startWorkerThread();
@@ -450,7 +452,7 @@ namespace remoted::scanvd
                 // (AF_UNIX) to actually be treated as a Unix domain socket.
                 httplib::Client client(m_vdModulesdSocketPath);
                 client.set_address_family(AF_UNIX);
-                client.set_read_timeout(VD_SCAN_READ_TIMEOUT_SECONDS, 0);
+                client.set_read_timeout(m_readTimeoutSeconds, 0);
                 client.set_write_timeout(VD_SCAN_WRITE_TIMEOUT_SECONDS, 0);
 
                 nlohmann::json requestBody;
@@ -505,6 +507,7 @@ namespace remoted::scanvd
         ScanVdMetrics& m_metrics;
         std::string m_vdModulesdSocketPath;
         size_t m_maxTrackedAgents;
+        long m_readTimeoutSeconds;
         std::atomic<bool> m_stopping;
         std::vector<std::thread> m_workerThreads;
         std::mutex m_queueMutex;
@@ -516,9 +519,10 @@ namespace remoted::scanvd
     ScanVdHandlerImpl::ScanVdHandlerImpl(std::shared_ptr<remoted::common::VdClient> vdClient,
                                          ScanVdMetrics& metrics,
                                          std::string vdModulesdSocketPath,
-                                         size_t maxTrackedAgents)
-        : m_impl(
-              std::make_unique<Impl>(std::move(vdClient), metrics, std::move(vdModulesdSocketPath), maxTrackedAgents))
+                                         size_t maxTrackedAgents,
+                                         int readTimeoutSeconds)
+        : m_impl(std::make_unique<Impl>(
+              std::move(vdClient), metrics, std::move(vdModulesdSocketPath), maxTrackedAgents, readTimeoutSeconds))
     {
     }
 

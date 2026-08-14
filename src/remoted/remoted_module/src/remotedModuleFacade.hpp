@@ -399,7 +399,11 @@ private:
         // queries (queue/sockets/modulesd), but triggers the scan itself over VD's separate,
         // dedicated scan socket (queue/sockets/modulesd-vdscan -- see ScanVdHandlerImpl's default
         // argument) so a burst of long-running scans can never starve /offset queries.
-        m_scanVdHandler = std::make_unique<remoted::scanvd::ScanVdHandlerImpl>(vdClient, m_scanVdMetrics);
+        m_scanVdHandler = std::make_unique<remoted::scanvd::ScanVdHandlerImpl>(vdClient,
+                                                                               m_scanVdMetrics,
+                                                                               "/queue/sockets/modulesd-vdscan",
+                                                                               10000,
+                                                                               m_config.scanvd_read_timeout_sec);
 
         m_authGateway->addAuthenticatedRoute(*m_httpServer,
                                              remoted::http::Method::Post,

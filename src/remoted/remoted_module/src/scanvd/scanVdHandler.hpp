@@ -40,11 +40,15 @@ namespace remoted::scanvd
          * backing off, or executing) before new requests are rejected with QueueFull. Defaults to
          * the real production limit; overridable so tests can reach that limit without needing
          * 10000 distinct agents.
+         * @param readTimeoutSeconds Wait for modulesd's scan response. Follows the module's
+         * <=0 -> built-in default convention, so remoted can pass remoted.scanvd_read_timeout
+         * through unconditionally.
          */
         ScanVdHandlerImpl(std::shared_ptr<remoted::common::VdClient> vdClient,
                           ScanVdMetrics& metrics,
                           std::string vdModulesdSocketPath = "/queue/sockets/modulesd-vdscan",
-                          size_t maxTrackedAgents = 10000);
+                          size_t maxTrackedAgents = 10000,
+                          int readTimeoutSeconds = 0);
         ~ScanVdHandlerImpl() override;
 
         void handleVdScan(uint32_t agentId,
