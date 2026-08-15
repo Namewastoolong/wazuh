@@ -49,18 +49,23 @@ bool connect_server(int server_id, bool verbose)
 {
     timeout = getDefine_Int("agent", "recv_timeout", 1, 600);
 
-    /* Close socket if available */
-    if (agt->sock >= 0) {
+    /* Close socket if available. Locked so a concurrent sender in send_msg()
+     * (which only ever touches agt->sock under this same mutex) can't read a
+     * descriptor that's being closed out from under it. */
+    send_mutex_lock();
+    bool had_old_socket = agt->sock >= 0;
+    if (had_old_socket) {
         OS_CloseSocket(agt->sock);
         agt->sock = -1;
+    }
+    send_mutex_unlock();
 
-        if (agt->server[agt->rip_id].rip) {
-            if (verbose) {
-                minfo("Closing connection to server ([%s]:%d/%s).",
-                    agt->server[agt->rip_id].rip,
-                    agt->server[agt->rip_id].port,
-                    agt->server[agt->rip_id].protocol == IPPROTO_UDP ? "udp" : "tcp");
-            }
+    if (had_old_socket && agt->server[agt->rip_id].rip) {
+        if (verbose) {
+            minfo("Closing connection to server ([%s]:%d/%s).",
+                agt->server[agt->rip_id].rip,
+                agt->server[agt->rip_id].port,
+                agt->server[agt->rip_id].protocol == IPPROTO_UDP ? "udp" : "tcp");
         }
     }
 
@@ -93,14 +98,17 @@ bool connect_server(int server_id, bool verbose)
             agt->server[server_id].port,
             agt->server[server_id].protocol == IPPROTO_UDP ? "udp" : "tcp");
     }
+    int new_sock;
     if (agt->server[server_id].protocol == IPPROTO_UDP) {
-        agt->sock = OS_ConnectUDP(agt->server[server_id].port, ip_address, strchr(ip_address, ':') != NULL ? 1 : 0, agt->server[server_id].network_interface);
+        new_sock = OS_ConnectUDP(agt->server[server_id].port, ip_address, strchr(ip_address, ':') != NULL ? 1 : 0, agt->server[server_id].network_interface);
     } else {
-        agt->sock = OS_ConnectTCP(agt->server[server_id].port, ip_address, strchr(ip_address, ':') != NULL ? 1 : 0, agt->server[server_id].network_interface);
+        new_sock = OS_ConnectTCP(agt->server[server_id].port, ip_address, strchr(ip_address, ':') != NULL ? 1 : 0, agt->server[server_id].network_interface);
     }
 
-    if (agt->sock < 0) {
+    if (new_sock < 0) {
+        send_mutex_lock();
         agt->sock = -1;
+        send_mutex_unlock();
 
         if (verbose) {
             #ifdef WIN32
@@ -115,26 +123,33 @@ bool connect_server(int server_id, bool verbose)
                 int bmode = 1;
 
                 /* Set socket to non-blocking */
-                ioctlsocket(agt->sock, FIONBIO, (u_long FAR *) &bmode);
+                ioctlsocket(new_sock, FIONBIO, (u_long FAR *) &bmode);
             }
         #endif
         if (agt->server[server_id].protocol != IPPROTO_UDP) {
             /* Detect a silently half-closed TCP connection (no FIN/RST seen)
-             * and bound how long a blocked send() may hold send_mutex. */
-            if (OS_SetKeepalive(agt->sock) < 0) {
+             * and bound how long a blocked send() may hold send_mutex. Applied
+             * on the local fd, before it's published to agt->sock, so no
+             * sender can ever observe an unconfigured socket. */
+            if (OS_SetKeepalive(new_sock) < 0) {
                 mwarn("OS_SetKeepalive failed with error '%s'", strerror(errno));
             } else {
                 int keepidle = getDefine_Int("agent", "tcp_keepidle", 1, 7200);
                 int keepintvl = getDefine_Int("agent", "tcp_keepintvl", 1, 100);
                 int keepcnt = getDefine_Int("agent", "tcp_keepcnt", 1, 50);
-                OS_SetKeepalive_Options(agt->sock, keepidle, keepintvl, keepcnt);
+                OS_SetKeepalive_Options(new_sock, keepidle, keepintvl, keepcnt);
             }
 
             int send_timeout = getDefine_Int("agent", "send_timeout", 1, 600);
-            if (OS_SetSendTimeout(agt->sock, send_timeout) < 0) {
+            if (OS_SetSendTimeout(new_sock, send_timeout) < 0) {
                 mwarn("OS_SetSendTimeout failed with error '%s'", strerror(errno));
             }
         }
+
+        send_mutex_lock();
+        agt->sock = new_sock;
+        send_mutex_unlock();
+
         agt->rip_id = server_id;
         last_connection_time = (int)time(NULL);
         os_free(ip_address);

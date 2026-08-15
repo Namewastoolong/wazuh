@@ -115,6 +115,11 @@ void sender_init();
 /* Send message to server */
 int send_msg(const char *msg, ssize_t msg_length);
 
+/* Acquire/release the same mutex send_msg() uses around agt->sock, so
+ * connect_server() can mutate agt->sock without racing a concurrent sender. */
+void send_mutex_lock(void);
+void send_mutex_unlock(void);
+
 /* Extract the shared files */
 char *getsharedfiles(void);
 

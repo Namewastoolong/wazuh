@@ -19,6 +19,14 @@ void sender_init() {
     w_mutex_init(&send_mutex, NULL);
 }
 
+void send_mutex_lock(void) {
+    w_mutex_lock(&send_mutex);
+}
+
+void send_mutex_unlock(void) {
+    w_mutex_unlock(&send_mutex);
+}
+
 /* Send a message to the server */
 int send_msg(const char *msg, ssize_t msg_length)
 {
@@ -59,6 +67,11 @@ int send_msg(const char *msg, ssize_t msg_length)
             case ECONNRESET:
             case ENOTCONN:
             case ECONNREFUSED:
+            case EBADF:
+                /* agt->sock points at a descriptor that is no longer open
+                 * (e.g. closed by another thread without updating agt->sock).
+                 * Without this, the agent would keep retrying send() on the
+                 * same dead descriptor forever instead of reconnecting. */
                 socket_dead = true;
                 break;
             case ETIMEDOUT:
@@ -103,6 +116,9 @@ int send_msg(const char *msg, ssize_t msg_length)
             break;
         case ENOTCONN:
             mdebug2("Socket not connected.");
+            break;
+        case EBADF:
+            mdebug2("Socket descriptor no longer valid.");
             break;
         case ETIMEDOUT:
         case EAGAIN:

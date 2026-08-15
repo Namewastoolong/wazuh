@@ -157,6 +157,13 @@ static void test_send_msg_econnrefused(void **state) {
     run_fatal_error_case(ECONNREFUSED, expect_mdebug2_any);
 }
 
+/* EBADF: fd is no longer open (e.g. closed by another thread without
+ * updating agt->sock) -> socket invalidated, instead of retrying forever
+ * on the same dead descriptor. */
+static void test_send_msg_ebadf(void **state) {
+    run_fatal_error_case(EBADF, expect_mdebug2_any);
+}
+
 /* ETIMEDOUT (retransmission exhausted, or SO_SNDTIMEO expiry) -> invalidated */
 static void test_send_msg_etimedout(void **state) {
     run_fatal_error_case(ETIMEDOUT, expect_mwarn_any);
@@ -231,6 +238,7 @@ int main(void) {
         cmocka_unit_test_setup_teardown(test_send_msg_econnreset, setup, teardown),
         cmocka_unit_test_setup_teardown(test_send_msg_enotconn, setup, teardown),
         cmocka_unit_test_setup_teardown(test_send_msg_econnrefused, setup, teardown),
+        cmocka_unit_test_setup_teardown(test_send_msg_ebadf, setup, teardown),
         cmocka_unit_test_setup_teardown(test_send_msg_etimedout, setup, teardown),
         cmocka_unit_test_setup_teardown(test_send_msg_eagain, setup, teardown),
         cmocka_unit_test_setup_teardown(test_send_msg_unknown_error_keeps_socket, setup, teardown),
